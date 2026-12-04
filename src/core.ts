@@ -2141,8 +2141,8 @@ const INSTITUTIONS = ["自營商", "投信", FOREIGN];
  * 散戶＝三大法人以外的全部交易人，散戶淨部位＝−(三大法人淨部位合計)，
  * 多空比＝散戶淨部位 ÷ 該契約全市場未平倉（一般時段各月份合計，不含價差）。
  * 2026-12-03 實測與券商發布的籌碼快訊逐項相符。
- * 不提供未平倉增減：交易淨口數與前後兩天未平倉淨口數的差實測對不上（12-02→12-03 外資台指期差 +1387，
- * 交易淨口數 493），而上游只給最新一天。
+ * 增減＝今天的未平倉淨口數減前一交易日的（前一天取自 D1 存檔，見 addChipsChange）。不能拿交易淨口數代替：
+ * 兩者實測對不上（12-02→12-03 外資台指期差 +1387，交易淨口數 493）。
  */
 export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[], caveats: string[]) {
   const failed = (l: string) => errors.some((e) => e.source === l);
@@ -2158,9 +2158,10 @@ export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[],
   const txo = src.instCallPut.filter((r) => r["ContractCode"] === "臺指選擇權" && r["Item"] === FOREIGN);
   const callRow = txo.find((r) => String(r["CallPut"]).toUpperCase() === "CALL");
   const putRow = txo.find((r) => String(r["CallPut"]).toUpperCase() === "PUT");
-  const foreignTxo = callRow || putRow ? { "買權": position(callRow), "賣權": position(putRow) } : null;
   const txoDate = rocToIso(txo[0]?.["Date"]);
-  if (txoDate && date && txoDate !== date) caveats.push(`臺指選擇權法人部位的日期（${txoDate}）與期貨法人部位（${date}）不同。`);
+  const sameDay = !txoDate || !date || txoDate === date;
+  if (!sameDay) caveats.push(`臺指選擇權法人部位的日期（${txoDate}）與期貨法人部位（${date}）不同，不列出。`);
+  const foreignTxo = sameDay && (callRow || putRow) ? { "買權": position(callRow), "賣權": position(putRow) } : null;
 
   const retail = (name: string, code: string) => {
     const rows = futRows(name);
@@ -2203,8 +2204,8 @@ export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[],
     if (empty && failed(label)) caveats.push(`因為上游取得失敗，無法取得${label}。`);
   }
   caveats.push(
-    "單位為口。交易淨口數是當天買進減賣出，不一定等於未平倉淨口數與前一交易日的差；" +
-      "本服務只有最新一天的資料，不提供未平倉增減。散戶指三大法人以外的全部交易人，" +
+    "單位為口。增減是未平倉淨口數與前一交易日的差；交易淨口數是當天買進減賣出，兩者不一定相等。" +
+      "散戶指三大法人以外的全部交易人，" +
       "散戶淨部位＝−(三大法人淨部位合計)；多空比＝散戶淨部位 ÷ 該契約全市場未平倉，正數偏多、負數偏空。",
   );
 
@@ -2217,6 +2218,75 @@ export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[],
     "Put/Call 比": pcr,
   };
 }
+
+export type ChipsMarket = ReturnType<typeof buildChipsMarket>;
+
+/** 每天存進 D1 的籌碼快訊淨部位（archive.ts 的 chips_daily），也是算增減時的前一天。 */
+export interface ChipsPositions {
+  date: string;
+  tx_foreign: number | null;
+  call_foreign: number | null;
+  put_foreign: number | null;
+  mtx_retail: number | null;
+  tmf_retail: number | null;
+}
+
+/** 籌碼快訊裡每個帶「未平倉淨口數」的段落，以及它在存檔裡的欄位。 */
+function chipsSections(c: ChipsMarket): [keyof Omit<ChipsPositions, "date">, Record<string, unknown> | null][] {
+  return [
+    ["tx_foreign", c["外資台指期"]],
+    ["call_foreign", c["外資臺指選擇權"]?.["買權"] ?? null],
+    ["put_foreign", c["外資臺指選擇權"]?.["賣權"] ?? null],
+    ["mtx_retail", c["散戶小台"]],
+    ["tmf_retail", c["散戶微台"]],
+  ];
+}
+
+export function chipsPositions(c: ChipsMarket): ChipsPositions | null {
+  if (!c["日期"]) return null;
+  const p: ChipsPositions = { date: c["日期"], tx_foreign: null, call_foreign: null, put_foreign: null, mtx_retail: null, tmf_retail: null };
+  for (const [key, s] of chipsSections(c)) p[key] = (s?.["未平倉淨口數"] as number | null | undefined) ?? null;
+  return p;
+}
+
+/** 前一個交易日（週末與休市日表上的休市日跳過）。往前跨進休市日表沒有的年份時無從判斷，回 null。 */
+export function previousTradingDay(date: string, table: HolidayTable): string | null {
+  const closed = closedDates(table.rows);
+  const years = new Set([...closed.keys()].map((d) => d.slice(0, 4)));
+  let d = addDays(date, -1);
+  while (!isWeekday(d) || closed.has(d)) d = addDays(d, -1);
+  return years.has(d.slice(0, 4)) ? d : null;
+}
+
+/**
+ * 每段加上「增減」＝今天的未平倉淨口數 − 前一交易日的。前一天只接受剛好是前一個交易日的存檔：
+ * 漏存一天時，拿兩天前的數字相減會被讀成一天的變化。不符時增減一律 null 並說明。
+ */
+export function addChipsChange(
+  c: ChipsMarket,
+  prev: ChipsPositions | null,
+  expectedPrev: string | null,
+  caveats: string[],
+  unavailable?: string,
+): void {
+  const ok = !unavailable && prev !== null && expectedPrev !== null && prev.date === expectedPrev;
+  for (const [key, s] of chipsSections(c)) {
+    if (!s) continue;
+    const now = s["未平倉淨口數"] as number | null;
+    const before = ok ? prev[key] : null;
+    s["增減"] = now !== null && before !== null ? now - before : null;
+  }
+  if (ok) return;
+  if (unavailable) caveats.push(unavailable);
+  else if (expectedPrev === null) caveats.push("無法確認前一個交易日（休市日表取得失敗或未涵蓋），增減不計算。");
+  else {
+    const latest = prev ? `最近一筆是 ${prev.date}` : "還沒有任何存檔";
+    caveats.push(`前一交易日（${expectedPrev}）沒有籌碼存檔（${latest}；存檔自 ${CHIPS_ARCHIVE_SINCE} 起每天累積），增減不計算。`);
+  }
+}
+
+/** 籌碼快訊開始存檔的日期。上游只有最新一天，更早的無法回補。 */
+export const CHIPS_ARCHIVE_SINCE = "2026-12-04";
 
 // ============================================================================
 // 事件行事曆（snapshot.market 的 scope="events"）

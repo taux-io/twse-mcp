@@ -1,8 +1,9 @@
 /**
- * archive.ts — 每日把三份上市資料存進 D1，自己累積歷史：日成交資訊（daily_quotes）、
- * 本益比／殖利率／股價淨值比（pe_daily）、融資融券餘額（margin_daily）。
+ * archive.ts — 每日把開放資料存進 D1，自己累積歷史：日成交資訊（daily_quotes）、
+ * 本益比／殖利率／股價淨值比（pe_daily）、融資融券餘額（margin_daily），
+ * 以及期交所算出的籌碼快訊淨部位（chips_daily，scope="chips" 用來算未平倉增減）。
  *
- * 證交所 OpenAPI 只有最新一個交易日，「這個月漲了多少」答不了；歷史只能從開始存的那天起累積。
+ * 證交所與期交所 OpenAPI 只有最新一個交易日，「這個月漲了多少」答不了；歷史只能從開始存的那天起累積。
  * 只存 OpenAPI（政府資料開放授權）的資料，不存即時報價，也不存任何使用者資訊。
  *
  * 資安：寫入只由 Cron 觸發（server.ts 的 scheduled），沒有任何 HTTP 路由能寫入；
@@ -11,14 +12,16 @@
  * D1 的兩個限制決定了寫法：每個查詢最多 100 個綁定參數（免費、付費方案相同），
  * 每次執行最多 50 個 D1 查詢（免費方案；付費方案是 1,000，2026-10-31 查證，帳戶已升級付費）。
  * 一天約 1,100–1,400 檔 × 6–15 欄，逐列或多列 VALUES 都會超過綁定參數上限；所以整天的資料轉成一個 JSON 參數，
- * 用一條 INSERT … SELECT … FROM json_each(?) 寫入。每張表兩個查詢（建表、寫入），整次共六個。
+ * 用一條 INSERT … SELECT … FROM json_each(?) 寫入。每張表兩個查詢（建表、寫入），整次共八個。
  *
  * 主鍵是（代號、交易日），交易日取自資料本身，不用執行當下的時間：一天跑兩次、上游還沒更新
  * 而拿到前一天的資料，都只是覆寫同一批列。唯一的例外是融資融券——上游那份沒有日期欄位，
  * 借用同一次抓到的日成交資訊的交易日（假設與對帳方法見 docs/adr/0003-d1-daily-archive.md）。
  */
-import { num, rocToIso, type Row } from "./core";
-import { DS_DAY, DS_MARGIN, DS_PE, fetchDataset } from "./twse";
+import { buildChipsMarket, chipsPositions, num, rocToIso, type ChipsPositions, type Row } from "./core";
+import {
+  DS_DAY, DS_FUT_DAILY, DS_INST_CALL_PUT, DS_INST_CONTRACTS, DS_MARGIN, DS_PCR, DS_PE, fetchDataset,
+} from "./twse";
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS daily_quotes (
   code TEXT NOT NULL,
@@ -188,14 +191,68 @@ async function archiveOne(run: () => Promise<TableResult>): Promise<TableResult>
   }
 }
 
+const SCHEMA_CHIPS = `CREATE TABLE IF NOT EXISTS chips_daily (
+  date TEXT PRIMARY KEY,
+  tx_foreign INTEGER,
+  call_foreign INTEGER,
+  put_foreign INTEGER,
+  mtx_retail INTEGER,
+  tmf_retail INTEGER
+) WITHOUT ROWID`;
+
+// 排程一天跑兩次：第二次某份上游壞了算出 null，不能蓋掉第一次存好的數字。
+const UPSERT_CHIPS = `INSERT INTO chips_daily (date, tx_foreign, call_foreign, put_foreign, mtx_retail, tmf_retail)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+ON CONFLICT(date) DO UPDATE SET
+  tx_foreign = COALESCE(excluded.tx_foreign, tx_foreign),
+  call_foreign = COALESCE(excluded.call_foreign, call_foreign),
+  put_foreign = COALESCE(excluded.put_foreign, put_foreign),
+  mtx_retail = COALESCE(excluded.mtx_retail, mtx_retail),
+  tmf_retail = COALESCE(excluded.tmf_retail, tmf_retail)`;
+
+/** 籌碼快訊的淨部位，用與 scope="chips" 同一個 buildChipsMarket 算，存的與回應的定義一致。 */
+async function archiveChips(db: D1Database): Promise<TableResult> {
+  const [instContracts, instCallPut, pcr, futDaily] = await Promise.all(
+    [DS_INST_CONTRACTS, DS_INST_CALL_PUT, DS_PCR, DS_FUT_DAILY].map((ds) => fetchDataset(ds).catch(() => [] as Row[])),
+  );
+  const p = chipsPositions(buildChipsMarket({ instContracts, instCallPut, pcr, futDaily }, [], []));
+  if (!p) throw new Error("三大法人各期貨契約沒有取得或沒有日期，籌碼快訊不存");
+  await db.prepare(SCHEMA_CHIPS).run();
+  await db
+    .prepare(UPSERT_CHIPS)
+    .bind(p.date, p.tx_foreign, p.call_foreign, p.put_foreign, p.mtx_retail, p.tmf_retail)
+    .run();
+  return { rows: 1, dates: [p.date] };
+}
+
+const PREV_CHIPS = `SELECT date, tx_foreign, call_foreign, put_foreign, mtx_retail, tmf_retail
+FROM chips_daily WHERE date < ?1 ORDER BY date DESC LIMIT 1`;
+
 /**
- * 每日存檔：日成交資訊、本益比殖利率股價淨值比、融資融券餘額，三張表。
+ * date 之前最近一筆籌碼存檔（只讀一列）。D1 沒綁定、出錯或表還沒建（讀取端先於第一次排程部署）時回
+ * unavailable，錯誤內容不外洩、不寫 log，與 stockHistory 相同。
+ */
+export async function previousChips(
+  db: D1Database | undefined,
+  date: string,
+): Promise<{ prev: ChipsPositions | null; unavailable?: string }> {
+  const unavailable = "籌碼存檔暫時無法取得，增減不計算。";
+  if (!db) return { prev: null, unavailable };
+  try {
+    return { prev: (await db.prepare(PREV_CHIPS).bind(date).first<ChipsPositions>()) ?? null };
+  } catch {
+    return { prev: null, unavailable };
+  }
+}
+
+/**
+ * 每日存檔：日成交資訊、本益比殖利率股價淨值比、融資融券餘額、籌碼快訊，四張表。
  * 融資融券那份上游沒有日期欄位，日期用同一次抓到的日成交資訊的交易日。
- * 三張表各自成敗：一份上游壞了，其他兩份照存。
+ * 各表各自成敗：一份上游壞了，其他照存。
  */
 export async function archiveDaily(
   db: D1Database,
-): Promise<{ daily_quotes: TableResult; pe_daily: TableResult; margin_daily: TableResult }> {
+): Promise<{ daily_quotes: TableResult; pe_daily: TableResult; margin_daily: TableResult; chips_daily: TableResult }> {
   let day = "";
   const daily_quotes = await archiveOne(async () => {
     const quotes = quoteTuples(await fetchDataset(DS_DAY));
@@ -210,7 +267,8 @@ export async function archiveDaily(
     if (!day) throw new Error("融資融券沒有日期欄位，要借日成交資訊的交易日，但這次日成交資訊沒有取得，所以不存");
     return writeTable(db, SCHEMA_MARGIN, INSERT_MARGIN, marginTuples(await fetchDataset(DS_MARGIN), day));
   });
-  return { daily_quotes, pe_daily, margin_daily };
+  const chips_daily = await archiveOne(() => archiveChips(db));
+  return { daily_quotes, pe_daily, margin_daily, chips_daily };
 }
 
 /** 存檔開始的日期（第一筆正式存檔）。歷史不足時照實說從哪天開始，不必為此多查一次 MIN(date)。 */

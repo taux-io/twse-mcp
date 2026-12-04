@@ -1,7 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/server";
-import { ARCHIVE_PE_MARGIN_SINCE, ARCHIVE_SINCE, archiveDaily, marginTuples, peTuples, quoteTuples, stockHistory } from "../src/archive";
+import {
+  ARCHIVE_PE_MARGIN_SINCE, ARCHIVE_SINCE, archiveDaily, marginTuples, peTuples, previousChips, quoteTuples, stockHistory,
+} from "../src/archive";
 
 const DAY = [
   { Date: "1150924", Code: "2330", Name: "台積電", TradeVolume: "14,557,662", TradeValue: "36,1", OpeningPrice: "2,480", HighestPrice: "2,490", LowestPrice: "2,470", ClosingPrice: "2,475", Change: "-25.0000", Transaction: "31,000" },
@@ -54,13 +56,33 @@ describe("每日存檔：融資融券餘額", () => {
   });
 });
 
+// 期交所三大法人（2026-12-03 真實數字的子集）。
+const fut = (ContractCode: string, Item: string, oi: string) => ({
+  Date: "20261203", ContractCode, Item, "OpenInterest(Net)": oi, "TradingVolume(Net)": "1",
+});
+const CHIPS_INST = [
+  fut("臺股期貨", "外資及陸資", "-106688"),
+  fut("小型臺指期貨", "自營商", "-1702"), fut("小型臺指期貨", "投信", "-22"), fut("小型臺指期貨", "外資及陸資", "7602"),
+  fut("微型臺指期貨", "自營商", "-25253"), fut("微型臺指期貨", "投信", "0"), fut("微型臺指期貨", "外資及陸資", "22419"),
+];
+const CHIPS_CALL_PUT = [
+  { Date: "20261203", ContractCode: "臺指選擇權", CallPut: "CALL", Item: "外資及陸資", "OpenInterest(Net)": "13390", "TradingVolume(Net)": "601" },
+  { Date: "20261203", ContractCode: "臺指選擇權", CallPut: "PUT", Item: "外資及陸資", "OpenInterest(Net)": "555", "TradingVolume(Net)": "-845" },
+];
+
 /** 依網址回不同資料集的假 fetch；值是 Error 的資料集回 500。 */
-function stubUpstream(by: { day?: unknown[] | Error; pe?: unknown[] | Error; margin?: unknown[] | Error }) {
+function stubUpstream(by: {
+  day?: unknown[] | Error; pe?: unknown[] | Error; margin?: unknown[] | Error;
+  inst?: unknown[] | Error; callPut?: unknown[] | Error;
+}) {
+  const inst = "inst" in by ? by.inst : CHIPS_INST;
+  const callPut = "callPut" in by ? by.callPut : CHIPS_CALL_PUT;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input instanceof Request ? input.url : input);
-      const body = url.includes("STOCK_DAY_ALL") ? by.day : url.includes("BWIBBU_ALL") ? by.pe : url.includes("MI_MARGN") ? by.margin : undefined;
+      const body = url.includes("STOCK_DAY_ALL") ? by.day : url.includes("BWIBBU_ALL") ? by.pe : url.includes("MI_MARGN") ? by.margin
+        : url.includes("DetailsOfFuturesContractsBytheDate") ? inst : url.includes("CallsAndPutsBytheDate") ? callPut : undefined;
       if (body === undefined || body instanceof Error) return new Response("upstream down", { status: 500 });
       return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
     }),
@@ -89,10 +111,10 @@ describe("每日存檔：三張表一起存", () => {
     stubUpstream({ day: DAY, pe: PE, margin: MARGIN });
     const { db, writes, prepared } = recordingDb();
     const r = await archiveDaily(db);
-    // 查詢總數遠低於免費方案每次執行 50 個的上限：3 張表 × （建表 + 寫入）
-    expect(prepared).toHaveLength(6);
-    expect(writes).toHaveLength(3);
-    for (const w of writes) {
+    // 查詢總數遠低於免費方案每次執行 50 個的上限：4 張表 × （建表 + 寫入）
+    expect(prepared).toHaveLength(8);
+    expect(writes).toHaveLength(4);
+    for (const w of writes.filter((w) => !w.sql.includes("chips_daily"))) {
       expect(w.sql).toContain("json_each(?1)");
       expect(w.bind).toHaveLength(1);
     }
@@ -105,6 +127,7 @@ describe("每日存檔：三張表一起存", () => {
       daily_quotes: { rows: 1, dates: ["2026-09-24"] },
       pe_daily: { rows: 2, dates: ["2026-10-20"] },
       margin_daily: { rows: 2, dates: ["2026-09-24"] },
+      chips_daily: { rows: 1, dates: ["2026-12-03"] },
     });
   });
 });
@@ -114,7 +137,7 @@ describe("每日存檔：一張表失敗不拖垮其他張", () => {
     stubUpstream({ day: DAY, pe: new Error("down"), margin: MARGIN });
     const { db, writes } = recordingDb();
     const r = await archiveDaily(db);
-    expect(writes.map((w) => /INTO (\w+)/.exec(w.sql)![1]).sort()).toEqual(["daily_quotes", "margin_daily"]);
+    expect(writes.map((w) => /INTO (\w+)/.exec(w.sql)![1]).sort()).toEqual(["chips_daily", "daily_quotes", "margin_daily"]);
     expect(r.daily_quotes.rows).toBe(1);
     expect(r.margin_daily.rows).toBe(2);
     expect(r.pe_daily).toEqual({ rows: 0, dates: [], error: expect.any(String) });
@@ -126,7 +149,7 @@ describe("每日存檔：價量抓不到時融資融券不能存", () => {
     stubUpstream({ day: new Error("down"), pe: PE, margin: MARGIN });
     const { db, writes } = recordingDb();
     const r = await archiveDaily(db);
-    expect(writes.map((w) => /INTO (\w+)/.exec(w.sql)![1])).toEqual(["pe_daily"]);
+    expect(writes.map((w) => /INTO (\w+)/.exec(w.sql)![1])).toEqual(["pe_daily", "chips_daily"]);
     expect(r.daily_quotes.error).toEqual(expect.any(String));
     expect(r.pe_daily.rows).toBe(2);
     expect(r.margin_daily).toEqual({ rows: 0, dates: [], error: expect.stringContaining("交易日") });
@@ -145,6 +168,7 @@ function sqliteD1() {
         bind: (...a: unknown[]) => ({
           run: async () => (sqlite.prepare(sql).run(...(a as never[])), {}),
           all: async () => ({ results: sqlite.prepare(sql).all(...(a as never[])) }),
+          first: async () => sqlite.prepare(sql).get(...(a as never[])) ?? null,
         }),
         run: async () => (sqlite.exec(sql), {}),
       };
@@ -177,6 +201,55 @@ describe("每日存檔：真的 SQLite 跑一遍", () => {
   });
 });
 
+describe("每日存檔：籌碼快訊淨部位（真的 SQLite）", () => {
+  it("存外資台指期、選擇權買權賣權與散戶小台微台的淨部位，日期取自資料", async () => {
+    stubUpstream({});
+    const { db, sqlite } = sqliteD1();
+    await archiveDaily(db);
+    expect(sqlite.prepare("SELECT * FROM chips_daily").all()).toEqual([
+      { date: "2026-12-03", tx_foreign: -106688, call_foreign: 13390, put_foreign: 555, mtx_retail: -5878, tmf_retail: 2834 },
+    ]);
+  });
+
+  it("第二次排程時選擇權表壞了：不蓋掉第一次存好的買權賣權", async () => {
+    const { db, sqlite } = sqliteD1();
+    stubUpstream({});
+    await archiveDaily(db);
+    stubUpstream({ callPut: new Error("down") });
+    await archiveDaily(db);
+    expect(sqlite.prepare("SELECT call_foreign, put_foreign FROM chips_daily").get()).toEqual({ call_foreign: 13390, put_foreign: 555 });
+  });
+
+  it("選擇權表的日期與期貨法人表不同：買權賣權存 NULL，不歸到錯的那一天", async () => {
+    const { db, sqlite } = sqliteD1();
+    stubUpstream({ callPut: CHIPS_CALL_PUT.map((r) => ({ ...r, Date: "20261202" })) });
+    await archiveDaily(db);
+    expect(sqlite.prepare("SELECT tx_foreign, call_foreign, put_foreign FROM chips_daily").get()).toEqual({
+      tx_foreign: -106688, call_foreign: null, put_foreign: null,
+    });
+  });
+
+  it("期貨法人表抓不到：不存，結果標出失敗", async () => {
+    stubUpstream({ inst: new Error("down") });
+    const { db, writes } = recordingDb();
+    const r = await archiveDaily(db);
+    expect(writes.some((w) => w.sql.includes("chips_daily"))).toBe(false);
+    expect(r.chips_daily.error).toEqual(expect.any(String));
+  });
+
+  it("previousChips 回指定日期之前最近的一筆；沒綁定或表還沒建時回 unavailable", async () => {
+    const { db, sqlite } = sqliteD1();
+    stubUpstream({});
+    await archiveDaily(db);
+    sqlite.exec("INSERT INTO chips_daily VALUES ('2026-12-01', 1, 2, 3, 4, 5)");
+    expect((await previousChips(db, "2026-12-04")).prev).toMatchObject({ date: "2026-12-03", tx_foreign: -106688 });
+    expect((await previousChips(db, "2026-12-03")).prev).toMatchObject({ date: "2026-12-01" });
+    expect(await previousChips(db, "2026-12-01")).toEqual({ prev: null });
+    expect((await previousChips(undefined, "2026-12-04")).unavailable).toContain("暫時無法取得");
+    expect((await previousChips(sqliteD1().db, "2026-12-04")).unavailable).toContain("暫時無法取得");
+  });
+});
+
 describe("排程（scheduled）", () => {
   const run = (env: Record<string, unknown>) =>
     (worker.scheduled as (c: unknown, e: unknown) => Promise<void>)({}, env);
@@ -195,6 +268,7 @@ describe("排程（scheduled）", () => {
       { archive: "daily_quotes", rows: 1, dates: ["2026-09-24"] },
       { archive: "pe_daily", rows: 2, dates: ["2026-10-20"] },
       { archive: "margin_daily", rows: 2, dates: ["2026-09-24"] },
+      { archive: "chips_daily", rows: 1, dates: ["2026-12-03"] },
     ]);
     log.mockRestore();
   });
@@ -206,7 +280,7 @@ describe("排程（scheduled）", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     await expect(run({ ARCHIVE: recordingDb().db })).rejects.toThrow(/pe_daily/);
     const lines = log.mock.calls.map((c) => JSON.parse(String(c[0])));
-    expect(lines.map((l) => l.archive)).toEqual(["daily_quotes", "pe_daily", "margin_daily"]);
+    expect(lines.map((l) => l.archive)).toEqual(["daily_quotes", "pe_daily", "margin_daily", "chips_daily"]);
     expect(lines[1].error).toEqual(expect.any(String));
     log.mockRestore();
   });

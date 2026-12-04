@@ -1088,17 +1088,61 @@ describe.each(ERAS)("MCP handler seam（%s era）", (era) => {
       const out = await callTool("snapshot.market", { scope: "chips" });
       const c = out["籌碼快訊"];
       expect(c.日期).toBe("2026-12-03");
-      expect(c.外資台指期).toEqual({ 未平倉淨口數: -106688, 交易淨口數: 493 });
+      // 沒有 D1 綁定：增減是 null 並說明，其他照常
+      expect(c.外資台指期).toEqual({ 未平倉淨口數: -106688, 交易淨口數: 493, 增減: null });
       expect(c.外資臺指選擇權).toEqual({
-        買權: { 未平倉淨口數: 13390, 交易淨口數: 601 },
-        賣權: { 未平倉淨口數: 555, 交易淨口數: -845 },
+        買權: { 未平倉淨口數: 13390, 交易淨口數: 601, 增減: null },
+        賣權: { 未平倉淨口數: 555, 交易淨口數: -845, 增減: null },
       });
       // 全市場未平倉只加一般時段各月份，不含盤後的 "-" 與價差列
-      expect(c.散戶微台).toEqual({ 未平倉淨口數: 2834, 交易淨口數: -20674, 全市場未平倉: 83158, "多空比%": 3.41 });
+      expect(c.散戶微台).toEqual({ 未平倉淨口數: 2834, 交易淨口數: -20674, 全市場未平倉: 83158, "多空比%": 3.41, 增減: null });
+      expect(out.caveats.join()).toContain("籌碼存檔暫時無法取得");
       expect(c.散戶小台).toMatchObject({ 未平倉淨口數: -5878, "多空比%": -16.7 });
       expect(c["Put/Call 比"]).toMatchObject({ "未平倉 Put/Call 比%": 85.33 });
       expect(out).not.toHaveProperty("期貨籌碼");
       expect(out).not.toHaveProperty("證券市場");
+    });
+
+    const withArchive = async (prev: Record<string, unknown> | null) => {
+      const binds: unknown[][] = [];
+      const archive = {
+        prepare: () => ({ bind: (...a: unknown[]) => (binds.push(a), { first: async () => prev }) }),
+      } as unknown as D1Database;
+      const res = await worker.fetch(
+        eraRequest(ERAS[0], "tools/call", { name: "snapshot.market", arguments: { scope: "chips" } }) as unknown as IncomingRequest,
+        { ARCHIVE: archive } as never,
+        ctx,
+      );
+      return { out: JSON.parse((await readPayload(res)).result.content[0].text), binds };
+    };
+    // 2026-12-02 的淨部位（期交所網站）。12-03 是週四，前一交易日就是 12-02。
+    const DEC2 = { date: "2026-12-02", tx_foreign: -108075, call_foreign: 13000, put_foreign: 600, mtx_retail: -7229, tmf_retail: 23313 };
+
+    it("增減＝今天的未平倉淨口數減前一交易日的存檔；只用資料日期查", async () => {
+      stub();
+      const { out, binds } = await withArchive(DEC2);
+      const c = out["籌碼快訊"];
+      expect(c.外資台指期.增減).toBe(1387);
+      expect(c.外資臺指選擇權.買權.增減).toBe(390);
+      expect(c.外資臺指選擇權.賣權.增減).toBe(-45);
+      expect(c.散戶小台.增減).toBe(1351);
+      expect(c.散戶微台.增減).toBe(-20479);
+      expect(binds).toEqual([["2026-12-03"]]);
+      expect(out.caveats.join()).not.toContain("增減不計算");
+    });
+
+    it("最近一筆存檔不是前一交易日（漏存）：增減是 null，不把兩天的差當成一天", async () => {
+      stub();
+      const { out } = await withArchive({ ...DEC2, date: "2026-12-01" });
+      expect(out["籌碼快訊"].外資台指期.增減).toBeNull();
+      expect(out.caveats.join()).toContain("前一交易日（2026-12-02）沒有籌碼存檔（最近一筆是 2026-12-01");
+    });
+
+    it("還沒有任何存檔：增減是 null 並說明", async () => {
+      stub();
+      const { out } = await withArchive(null);
+      expect(out["籌碼快訊"].散戶微台.增減).toBeNull();
+      expect(out.caveats.join()).toContain("還沒有任何存檔");
     });
 
     it("行情與法人部位不是同一天時不算多空比，並說明原因", async () => {

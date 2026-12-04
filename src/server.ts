@@ -18,7 +18,9 @@ import pkg from "../package.json";
 import {
   buildEtfSnapshot,
   CATALOG_SOURCE_NOTE,
+  addChipsChange,
   buildChipsMarket,
+  previousTradingDay,
   buildFuturesMarket,
   buildMarketEvents,
   esgLabel,
@@ -93,7 +95,7 @@ import {
   fetchSources,
   withRequestLimiter,
 } from "./twse";
-import { archiveDaily, stockHistory } from "./archive";
+import { archiveDaily, previousChips, stockHistory } from "./archive";
 import { COPY_SCRIPT_HASH, DATASET_COUNT, GA_SCRIPT_HASH, DATASETS_HTML, LLMS_TXT, PRIVACY_HTML, renderPage, ROBOTS_TXT, SITEMAP_XML } from "./site";
 import { APPLE_ICON_BASE64, FAVICON_ICO_BASE64, FAVICON_SVG } from "./icons";
 import { OG_IMAGE_BASE64 } from "./og-image";
@@ -743,12 +745,12 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
     {
       title: "Market overview",
       description:
-        "Whole-market overview for the previous trading day: TAIEX and its change, turnover, advancers and decliners, top 10 by volume, plus futures positioning (institutional net open interest, TAIEX futures positions, put/call ratio, large traders). scope=\"events\" lists ex-dividend dates and shareholder meetings in the next two weeks and attention/disposition stocks. scope=\"chips\" is a positioning brief: foreign investors' net open interest and net traded contracts in TAIEX futures and TAIEX options calls/puts, retail net positions and long/short ratios in mini (MTX) and micro (TMF) TAIEX futures, and the put/call ratio. Every scope also includes a trading calendar: whether the market is open today and the next trading day (TWSE holiday schedule). Sources: TWSE OpenAPI and TAIFEX OAS; not live. " +
+        "Whole-market overview for the previous trading day: TAIEX and its change, turnover, advancers and decliners, top 10 by volume, plus futures positioning (institutional net open interest, TAIEX futures positions, put/call ratio, large traders). scope=\"events\" lists ex-dividend dates and shareholder meetings in the next two weeks and attention/disposition stocks. scope=\"chips\" is a positioning brief: foreign investors' net open interest, its change from the previous trading day, and net traded contracts in TAIEX futures and TAIEX options calls/puts, retail net positions and long/short ratios in mini (MTX) and micro (TMF) TAIEX futures, and the put/call ratio. Every scope also includes a trading calendar: whether the market is open today and the next trading day (TWSE holiday schedule). Sources: TWSE OpenAPI and TAIFEX OAS; not live. " +
         "一次看完整體市場（前一交易日）：加權指數與漲跌、成交金額、上市股票漲跌家數、成交量前十名；" +
         "以及期貨籌碼：三大法人期貨未平倉淨部位、台指期各法人部位、Put/Call 比、台指期大額交易人淨部位。" +
         '只要其中一邊時用 scope="stock" 或 "futures"。' +
         'scope="events" 另外列出全市場的近期事件：兩週內的除權除息與股東會、今天公布的注意股、處置中與即將處置的股票（皆為上市）；' +
-        'scope="chips" 是籌碼快訊：外資台指期與臺指選擇權買權、賣權的淨未平倉與交易淨口數，散戶小台、微台的淨部位與多空比，以及 Put/Call 比。' +
+        'scope="chips" 是籌碼快訊：外資台指期與臺指選擇權買權、賣權的淨未平倉、與前一交易日相比的增減及交易淨口數，散戶小台、微台的淨部位與多空比，以及 Put/Call 比。' +
         "每個 scope 都附交易日曆：今天有沒有開盤、下一個交易日（證交所休市日表）。" +
         "只問某一檔股票的除息、注意或處置狀態時，用 snapshot.stock。" +
         "不含個別契約的行情價格；要查台指期、小台、個股期貨等單一期貨契約的收盤價與部位，用 snapshot.futures。",
@@ -806,9 +808,9 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
         caveats.push(`${e.source}取得失敗：${e.error}`);
       }
       let calendar: Record<string, unknown> | null = null;
-      if (cal.errors.length) caveats.push("休市日表取得失敗，無法確認今天是否開盤與下一個交易日");
+      const table = cal.errors.length ? null : withStoredHolidays(cal.rows.holidays, STORED_HOLIDAYS);
+      if (!table) caveats.push("休市日表取得失敗，無法確認今天是否開盤與下一個交易日");
       else {
-        const table = withStoredHolidays(cal.rows.holidays, STORED_HOLIDAYS);
         const t = tradingCalendar(taipeiToday(), table.rows, table);
         calendar = t.calendar;
         if (t.caveat) caveats.push(t.caveat);
@@ -816,6 +818,11 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
       const stockMarket = stock ? buildStockMarket(stock.rows, errors, caveats) : null;
       const futuresMarket = futures ? buildFuturesMarket(futures.rows, errors, caveats) : null;
       const chipsMarket = chips ? buildChipsMarket(chips.rows, errors, caveats) : null;
+      if (chipsMarket?.["日期"]) {
+        const { prev, unavailable } = await previousChips(archive, chipsMarket["日期"]);
+        const expected = table ? previousTradingDay(chipsMarket["日期"], table) : null;
+        addChipsChange(chipsMarket, prev, expected, caveats, unavailable);
+      }
       await explainDataGap(
         ((stockMarket?.["漲跌家數"] ?? null) as Row | null)?.["日期"] ??
           (futuresMarket as Row | null)?.["日期"] ??
