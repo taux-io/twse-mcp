@@ -20,7 +20,7 @@
  */
 import { buildChipsMarket, chipsPositions, num, rocToIso, type ChipsPositions, type Row } from "./core";
 import {
-  DS_DAY, DS_FUT_DAILY, DS_INST_CALL_PUT, DS_INST_CONTRACTS, DS_MARGIN, DS_PCR, DS_PE, fetchDataset,
+  DS_DAY, DS_INST_CALL_PUT, DS_INST_CONTRACTS, DS_MARGIN, DS_PE, fetchDataset,
 } from "./twse";
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS daily_quotes (
@@ -210,19 +210,33 @@ ON CONFLICT(date) DO UPDATE SET
   mtx_retail = COALESCE(excluded.mtx_retail, mtx_retail),
   tmf_retail = COALESCE(excluded.tmf_retail, tmf_retail)`;
 
-/** 籌碼快訊的淨部位，用與 scope="chips" 同一個 buildChipsMarket 算，存的與回應的定義一致。 */
+/**
+ * 籌碼快訊的淨部位，用與 scope="chips" 同一個 buildChipsMarket 算，存的與回應的定義一致。
+ * 淨部位只用到兩張法人表；Put/Call 比與行情表（多空比的分母）不存，不抓。
+ * 有欄位算不出來時照樣寫入其他欄位，但結果帶 error，讓這次排程標成失敗，缺的那幾欄才有人知道。
+ */
 async function archiveChips(db: D1Database): Promise<TableResult> {
-  const [instContracts, instCallPut, pcr, futDaily] = await Promise.all(
-    [DS_INST_CONTRACTS, DS_INST_CALL_PUT, DS_PCR, DS_FUT_DAILY].map((ds) => fetchDataset(ds).catch(() => [] as Row[])),
+  const failed: string[] = [];
+  const [instContracts, instCallPut] = await Promise.all(
+    [DS_INST_CONTRACTS, DS_INST_CALL_PUT].map((ds) =>
+      fetchDataset(ds).catch(() => (failed.push(ds), [] as Row[])),
+    ),
   );
-  const p = chipsPositions(buildChipsMarket({ instContracts, instCallPut, pcr, futDaily }, [], []));
+  const p = chipsPositions(buildChipsMarket({ instContracts, instCallPut, pcr: [], futDaily: [] }, [], []));
   if (!p) throw new Error("三大法人各期貨契約沒有取得或沒有日期，籌碼快訊不存");
   await db.prepare(SCHEMA_CHIPS).run();
   await db
     .prepare(UPSERT_CHIPS)
     .bind(p.date, p.tx_foreign, p.call_foreign, p.put_foreign, p.mtx_retail, p.tmf_retail)
     .run();
-  return { rows: 1, dates: [p.date] };
+  const missing = Object.entries(p).filter(([, v]) => v === null).map(([k]) => k);
+  const result: TableResult = { rows: 1, dates: [p.date] };
+  if (failed.length || missing.length) {
+    result.error = [failed.length && `取得失敗：${failed.join("、")}`, missing.length && `算不出來的欄位：${missing.join("、")}`]
+      .filter(Boolean)
+      .join("；");
+  }
+  return result;
 }
 
 const PREV_CHIPS = `SELECT date, tx_foreign, call_foreign, put_foreign, mtx_retail, tmf_retail

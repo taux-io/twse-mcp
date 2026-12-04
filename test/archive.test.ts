@@ -216,14 +216,17 @@ describe("每日存檔：籌碼快訊淨部位（真的 SQLite）", () => {
     stubUpstream({});
     await archiveDaily(db);
     stubUpstream({ callPut: new Error("down") });
-    await archiveDaily(db);
+    const r = await archiveDaily(db);
     expect(sqlite.prepare("SELECT call_foreign, put_foreign FROM chips_daily").get()).toEqual({ call_foreign: 13390, put_foreign: 555 });
+    // 照樣寫入，但標成失敗：排程才會報錯
+    expect(r.chips_daily).toMatchObject({ rows: 1, error: expect.stringContaining("CallsAndPuts") });
   });
 
   it("選擇權表的日期與期貨法人表不同：買權賣權存 NULL，不歸到錯的那一天", async () => {
     const { db, sqlite } = sqliteD1();
     stubUpstream({ callPut: CHIPS_CALL_PUT.map((r) => ({ ...r, Date: "20261202" })) });
-    await archiveDaily(db);
+    const r = await archiveDaily(db);
+    expect(r.chips_daily.error).toContain("call_foreign");
     expect(sqlite.prepare("SELECT tx_foreign, call_foreign, put_foreign FROM chips_daily").get()).toEqual({
       tx_foreign: -106688, call_foreign: null, put_foreign: null,
     });

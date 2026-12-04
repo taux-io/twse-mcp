@@ -2142,7 +2142,8 @@ const INSTITUTIONS = ["自營商", "投信", FOREIGN];
  * 多空比＝散戶淨部位 ÷ 該契約全市場未平倉（一般時段各月份合計，不含價差）。
  * 2026-12-03 實測與券商發布的籌碼快訊逐項相符。
  * 增減＝今天的未平倉淨口數減前一交易日的（前一天取自 D1 存檔，見 addChipsChange）。不能拿交易淨口數代替：
- * 兩者實測對不上（12-02→12-03 外資台指期差 +1387，交易淨口數 493）。
+ * 兩者對不上：期交所網站 12-02 的外資台指期淨未平倉 −108,075，到 12-03 差 +1,387，交易淨口數卻是 493
+ * （12-02 的數字由代理程式摘要網頁讀出，未逐字核對）。
  */
 export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[], caveats: string[]) {
   const failed = (l: string) => errors.some((e) => e.source === l);
@@ -2231,6 +2232,14 @@ export interface ChipsPositions {
   tmf_retail: number | null;
 }
 
+const CHIPS_SECTION_NAMES: Record<keyof Omit<ChipsPositions, "date">, string> = {
+  tx_foreign: "外資台指期",
+  call_foreign: "外資臺指選擇權買權",
+  put_foreign: "外資臺指選擇權賣權",
+  mtx_retail: "散戶小台",
+  tmf_retail: "散戶微台",
+};
+
 /** 籌碼快訊裡每個帶「未平倉淨口數」的段落，以及它在存檔裡的欄位。 */
 function chipsSections(c: ChipsMarket): [keyof Omit<ChipsPositions, "date">, Record<string, unknown> | null][] {
   return [
@@ -2270,12 +2279,15 @@ export function addChipsChange(
   unavailable?: string,
 ): void {
   const ok = !unavailable && prev !== null && expectedPrev !== null && prev.date === expectedPrev;
+  const gaps: string[] = [];
   for (const [key, s] of chipsSections(c)) {
     if (!s) continue;
     const now = s["未平倉淨口數"] as number | null;
     const before = ok ? prev[key] : null;
     s["增減"] = now !== null && before !== null ? now - before : null;
+    if (ok && before === null) gaps.push(CHIPS_SECTION_NAMES[key]);
   }
+  if (gaps.length) caveats.push(`前一交易日（${expectedPrev}）的存檔缺${gaps.join("、")}，這幾項的增減不計算。`);
   if (ok) return;
   if (unavailable) caveats.push(unavailable);
   else if (expectedPrev === null) caveats.push("無法確認前一個交易日（休市日表取得失敗或未涵蓋），增減不計算。");

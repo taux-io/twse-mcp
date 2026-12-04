@@ -1115,7 +1115,8 @@ describe.each(ERAS)("MCP handler seam（%s era）", (era) => {
       );
       return { out: JSON.parse((await readPayload(res)).result.content[0].text), binds };
     };
-    // 2026-12-02 的淨部位（期交所網站）。12-03 是週四，前一交易日就是 12-02。
+    // 測試用的前一天存檔。外資台指期與散戶小台微台取自期交所網站 12-02 的頁面，買權賣權是編的數字。
+    // 12-03 是週四，前一交易日就是 12-02。
     const DEC2 = { date: "2026-12-02", tx_foreign: -108075, call_foreign: 13000, put_foreign: 600, mtx_retail: -7229, tmf_retail: 23313 };
 
     it("增減＝今天的未平倉淨口數減前一交易日的存檔；只用資料日期查", async () => {
@@ -1136,6 +1137,14 @@ describe.each(ERAS)("MCP handler seam（%s era）", (era) => {
       const { out } = await withArchive({ ...DEC2, date: "2026-12-01" });
       expect(out["籌碼快訊"].外資台指期.增減).toBeNull();
       expect(out.caveats.join()).toContain("前一交易日（2026-12-02）沒有籌碼存檔（最近一筆是 2026-12-01");
+    });
+
+    it("前一天的存檔缺某一欄：只有那一項的增減是 null，並說明缺了哪一項", async () => {
+      stub();
+      const { out } = await withArchive({ ...DEC2, call_foreign: null });
+      expect(out["籌碼快訊"].外資臺指選擇權.買權.增減).toBeNull();
+      expect(out["籌碼快訊"].外資台指期.增減).toBe(1387);
+      expect(out.caveats.join()).toContain("存檔缺外資臺指選擇權買權");
     });
 
     it("還沒有任何存檔：增減是 null 並說明", async () => {

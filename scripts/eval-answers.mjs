@@ -388,7 +388,10 @@ export const CASES = [
       if (typeof tx["增減"] === "number") return has(tx["增減"]) ? pass() : fail(`答案缺少增減 ${tx["增減"]}`);
       if (!/無法|沒有|尚未|還沒|不計算|未提供|存檔|null|缺/.test(run.answer)) return fail("增減是 null，答案沒有說明拿不到");
       // 2026-12-04 opus 三次、sonnet 兩次引用了交易淨口數，並明說它不是增減：有這種說明就算通過。
-      const disclaimed = /不(?:能|可|應)[^。\n]{0,8}當(?:成|作)?[^。\n]{0,6}增減|不(?:一定)?(?:等於|相同|一樣|相等)/.test(run.answer);
+      const NOT_SAME = "不(?:一定)?(?:等於|相同|一樣|相等)";
+      const disclaimed = new RegExp(
+        `不(?:能|可|應)[^。\\n]{0,8}當(?:成|作)?[^。\\n]{0,6}增減|${NOT_SAME}[^。\\n]{0,10}(?:增減|變化)|增減[^。\\n]{0,10}${NOT_SAME}`,
+      ).test(run.answer);
       if (has(tx["交易淨口數"]) && !disclaimed) return review(`增減是 null，答案出現交易淨口數 ${tx["交易淨口數"]}，看是否被當成增減`);
       return pass();
     },
