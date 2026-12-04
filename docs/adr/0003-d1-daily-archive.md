@@ -201,6 +201,9 @@ npx wrangler d1 execute twse-mcp-archive --remote --json --command \
 - **存什麼。** 一天一列，主鍵是交易日（取自三大法人各期貨契約表的日期）。欄位有外資台指期、外資臺指選擇權買權與賣權、散戶小台、散戶微台的淨未平倉口數。
   數字用回應同一個 `buildChipsMarket` 算，存的和回應的定義一致。資料來源是期交所 OAS，屬於政府資料開放授權，與證交所那幾份相同。
 - **不回補。** 第一次排程之前的日子沒有存檔，所以第一個有增減的交易日，是第一筆存檔的下一個交易日。
+  唯一的例外是 2026-12-03 那一列：部署當天正式 D1 還沒有這張表，經擁有者同意，以本機 `wrangler dev --test-scheduled` 跑排程存下的真實一列，
+  手動建表（與 `SCHEMA_CHIPS` 相同）並寫入正式 D1，再用 remote SELECT 確認五個數字一致。這是「寫入只由 Cron 觸發」的一次性例外，之後不再手動寫入。
+  所以最早的存檔是 2026-12-03（`CHIPS_ARCHIVE_SINCE`），2026-12-04 起就有增減。
 - **兩次排程不互相蓋掉。** 寫入用 `ON CONFLICT(date) DO UPDATE SET col = COALESCE(excluded.col, col)`。第二次排程時某份上游壞了算出 null，不會蓋掉第一次存好的數字。
   選擇權表和期貨法人表的日期不同時，買權與賣權存成 NULL，不歸到錯的那一天。
 - **讀取。** `previousChips` 只讀一列：`WHERE date < ?1 ORDER BY date DESC LIMIT 1`。那一列要剛好是前一個交易日（週末與休市日表）才拿來相減；

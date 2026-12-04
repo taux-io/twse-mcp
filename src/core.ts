@@ -2297,8 +2297,8 @@ export function addChipsChange(
   }
 }
 
-/** 籌碼快訊開始存檔的日期。上游只有最新一天，更早的無法回補。 */
-export const CHIPS_ARCHIVE_SINCE = "2026-12-04";
+/** 籌碼快訊最早的存檔日期（2026-12-03 那筆是手動種入的，見 ADR 0003）。上游只有最新一天，更早的無法回補。 */
+export const CHIPS_ARCHIVE_SINCE = "2026-12-03";
 
 // ============================================================================
 // 事件行事曆（snapshot.market 的 scope="events"）
