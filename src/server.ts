@@ -18,6 +18,7 @@ import pkg from "../package.json";
 import {
   buildEtfSnapshot,
   CATALOG_SOURCE_NOTE,
+  buildChipsMarket,
   buildFuturesMarket,
   buildMarketEvents,
   esgLabel,
@@ -55,6 +56,7 @@ import {
 import {
   DS_CHAIRMAN,
   DS_INDICES,
+  DS_INST_CALL_PUT,
   DS_INST_CONTRACTS,
   DS_INST_TOTAL,
   DS_LARGE_TRADERS,
@@ -196,6 +198,7 @@ const LOOKUP_OUTPUT = z.looseObject({
 const MARKET_OUTPUT = z.looseObject({
   證券市場: section.optional(),
   期貨籌碼: section.optional(),
+  籌碼快訊: section.optional(),
   事件行事曆: section.optional(),
   交易日曆: section.optional(),
   note: z.string(),
@@ -740,11 +743,12 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
     {
       title: "Market overview",
       description:
-        "Whole-market overview for the previous trading day: TAIEX and its change, turnover, advancers and decliners, top 10 by volume, plus futures positioning (institutional net open interest, TAIEX futures positions, put/call ratio, large traders). scope=\"events\" lists ex-dividend dates and shareholder meetings in the next two weeks and attention/disposition stocks. Every scope also includes a trading calendar: whether the market is open today and the next trading day (TWSE holiday schedule). Sources: TWSE OpenAPI and TAIFEX OAS; not live. " +
+        "Whole-market overview for the previous trading day: TAIEX and its change, turnover, advancers and decliners, top 10 by volume, plus futures positioning (institutional net open interest, TAIEX futures positions, put/call ratio, large traders). scope=\"events\" lists ex-dividend dates and shareholder meetings in the next two weeks and attention/disposition stocks. scope=\"chips\" is a positioning brief: foreign investors' net open interest and net traded contracts in TAIEX futures and TAIEX options calls/puts, retail net positions and long/short ratios in mini (MTX) and micro (TMF) TAIEX futures, and the put/call ratio. Every scope also includes a trading calendar: whether the market is open today and the next trading day (TWSE holiday schedule). Sources: TWSE OpenAPI and TAIFEX OAS; not live. " +
         "一次看完整體市場（前一交易日）：加權指數與漲跌、成交金額、上市股票漲跌家數、成交量前十名；" +
         "以及期貨籌碼：三大法人期貨未平倉淨部位、台指期各法人部位、Put/Call 比、台指期大額交易人淨部位。" +
         '只要其中一邊時用 scope="stock" 或 "futures"。' +
         'scope="events" 另外列出全市場的近期事件：兩週內的除權除息與股東會、今天公布的注意股、處置中與即將處置的股票（皆為上市）；' +
+        'scope="chips" 是籌碼快訊：外資台指期與臺指選擇權買權、賣權的淨未平倉與交易淨口數，散戶小台、微台的淨部位與多空比，以及 Put/Call 比。' +
         "每個 scope 都附交易日曆：今天有沒有開盤、下一個交易日（證交所休市日表）。" +
         "只問某一檔股票的除息、注意或處置狀態時，用 snapshot.stock。" +
         "不含個別契約的行情價格；要查台指期、小台、個股期貨等單一期貨契約的收盤價與部位，用 snapshot.futures。",
@@ -752,9 +756,9 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
       outputSchema: MARKET_OUTPUT,
       inputSchema: {
         scope: z
-          .enum(["all", "stock", "futures", "events"])
+          .enum(["all", "stock", "futures", "events", "chips"])
           .default("all")
-          .describe('"all"（預設，證券市場加期貨籌碼）、"stock"、"futures"，或 "events"（近期事件行事曆）。'),
+          .describe('"all"（預設，證券市場加期貨籌碼）、"stock"、"futures"、"events"（近期事件行事曆），或 "chips"（籌碼快訊）。'),
       },
     },
     async ({ scope }) => {
@@ -762,8 +766,8 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
       const errors: SourceError[] = [];
       const L = MARKET_SOURCE_LABELS;
       // 交易日曆每個 scope 都附：休市日表 27 列、走邊緣快取，多抓一次的成本可以忽略。
-      const [stock, futures, events, cal] = await Promise.all([
-        scope === "futures" || scope === "events"
+      const [stock, futures, events, chips, cal] = await Promise.all([
+        scope !== "all" && scope !== "stock"
           ? null
           : fetchSources({
               indices: { dataset: DS_INDICES, label: L.indices },
@@ -771,7 +775,7 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
               breadth: { dataset: DS_DAY, label: L.breadth },
               top: { dataset: DS_TOP20, label: L.top },
             }),
-        scope === "stock" || scope === "events"
+        scope !== "all" && scope !== "futures"
           ? null
           : fetchSources({
               instTotal: { dataset: DS_INST_TOTAL, label: L.instTotal },
@@ -787,9 +791,17 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
               notice: { dataset: DS_NOTICE, label: L.notice },
               punish: { dataset: DS_PUNISH, label: L.punish },
             }),
+        scope !== "chips"
+          ? null
+          : fetchSources({
+              instContracts: { dataset: DS_INST_CONTRACTS, label: L.instContracts },
+              instCallPut: { dataset: DS_INST_CALL_PUT, label: L.instCallPut },
+              pcr: { dataset: DS_PCR, label: L.pcr },
+              futDaily: { dataset: DS_FUT_DAILY, label: L.futDaily },
+            }),
         fetchSources({ holidays: { dataset: DS_HOLIDAYS, label: "休市日表" } }),
       ]);
-      for (const e of [...(stock?.errors ?? []), ...(futures?.errors ?? []), ...(events?.errors ?? [])]) {
+      for (const e of [stock, futures, events, chips].flatMap((s) => s?.errors ?? [])) {
         errors.push(e);
         caveats.push(`${e.source}取得失敗：${e.error}`);
       }
@@ -803,14 +815,18 @@ function createServer({ realtime = true, archive }: { realtime?: boolean; archiv
       }
       const stockMarket = stock ? buildStockMarket(stock.rows, errors, caveats) : null;
       const futuresMarket = futures ? buildFuturesMarket(futures.rows, errors, caveats) : null;
+      const chipsMarket = chips ? buildChipsMarket(chips.rows, errors, caveats) : null;
       await explainDataGap(
-        ((stockMarket?.["漲跌家數"] ?? null) as Row | null)?.["日期"] ?? (futuresMarket as Row | null)?.["日期"],
+        ((stockMarket?.["漲跌家數"] ?? null) as Row | null)?.["日期"] ??
+          (futuresMarket as Row | null)?.["日期"] ??
+          chipsMarket?.["日期"],
         caveats,
       );
       return structured({
         ...(calendar ? { "交易日曆": calendar } : {}),
         ...(stockMarket ? { "證券市場": stockMarket } : {}),
         ...(futuresMarket ? { "期貨籌碼": futuresMarket } : {}),
+        ...(chipsMarket ? { "籌碼快訊": chipsMarket } : {}),
         ...(events ? { "事件行事曆": buildMarketEvents(events.rows, taipeiToday(), errors, caveats) } : {}),
         caveats,
         note: "皆為前一交易日（或各表最新一期）的收盤後資料，不是盤中即時；各段以資料中的日期為準",

@@ -53,6 +53,8 @@ export const REQUIRED = [
   "taifex/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
   "taifex/PutCallRatio",
   "taifex/OpenInterestOfLargeTradersFutures",
+  // snapshot.market 的 scope="chips"
+  "taifex/MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate",
   // snapshot.market 的 scope="events"
   "opendata/t187ap38_L",
   // snapshot.futures

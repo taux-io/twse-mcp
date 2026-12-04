@@ -1871,6 +1871,8 @@ export const MARKET_SOURCE_LABELS = {
   instContracts: "三大法人各期貨契約",
   pcr: "Put/Call 比",
   largeTraders: "期貨大額交易人",
+  instCallPut: "三大法人選擇權買賣權",
+  futDaily: "期貨每日交易行情",
   exRights: STOCK_SOURCE_LABELS.exRights,
   agm: "股東會公告",
   notice: STOCK_SOURCE_LABELS.notice,
@@ -2072,14 +2074,7 @@ export function buildFuturesMarket(src: FuturesMarketSources, errors: SourceErro
     "交易淨口數": num(r["TradingVolume(Net)"]),
   }));
 
-  const p = latest(src.pcr, "Date");
-  const pcr = p
-    ? {
-        "日期": rocToIso(p["Date"]),
-        "成交量 Put/Call 比%": num(p["PutCallVolumeRatio%"]),
-        "未平倉 Put/Call 比%": num(p["PutCallOIRatio%"]),
-      }
-    : null;
+  const pcr = latestPcr(src.pcr);
 
   // 大額交易人：取台指期「所有月份合計」（999912）與「全體交易人」（0）那一列。
   const lt = src.largeTraders.find(
@@ -2112,6 +2107,114 @@ export function buildFuturesMarket(src: FuturesMarketSources, errors: SourceErro
     "三大法人台指期": tx.length ? tx : null,
     "Put/Call 比": pcr,
     "台指期大額交易人": large,
+  };
+}
+
+function latestPcr(rows: Row[]) {
+  const p = latest(rows, "Date");
+  return p
+    ? {
+        "日期": rocToIso(p["Date"]),
+        "成交量 Put/Call 比%": num(p["PutCallVolumeRatio%"]),
+        "未平倉 Put/Call 比%": num(p["PutCallOIRatio%"]),
+      }
+    : null;
+}
+
+// ============================================================================
+// 籌碼快訊（snapshot.market 的 scope="chips"）
+// ============================================================================
+
+export interface ChipsMarketSources {
+  instContracts: Row[];
+  instCallPut: Row[];
+  pcr: Row[];
+  futDaily: Row[];
+}
+
+const FOREIGN = "外資及陸資";
+const INSTITUTIONS = ["自營商", "投信", FOREIGN];
+
+/**
+ * 外資台指期與臺指選擇權部位、散戶小台與微台淨部位與多空比、Put/Call 比。
+ *
+ * 散戶＝三大法人以外的全部交易人，散戶淨部位＝−(三大法人淨部位合計)，
+ * 多空比＝散戶淨部位 ÷ 該契約全市場未平倉（一般時段各月份合計，不含價差）。
+ * 2026-12-03 實測與券商發布的籌碼快訊逐項相符。
+ * 不提供未平倉增減：交易淨口數與前後兩天未平倉淨口數的差實測對不上（12-02→12-03 外資台指期差 +1387，
+ * 交易淨口數 493），而上游只給最新一天。
+ */
+export function buildChipsMarket(src: ChipsMarketSources, errors: SourceError[], caveats: string[]) {
+  const failed = (l: string) => errors.some((e) => e.source === l);
+  const L = MARKET_SOURCE_LABELS;
+  const date = rocToIso(latest(src.instContracts, "Date")?.["Date"]);
+
+  const position = (r: Row | undefined) =>
+    r ? { "未平倉淨口數": num(r["OpenInterest(Net)"]), "交易淨口數": num(r["TradingVolume(Net)"]) } : null;
+
+  const futRows = (name: string) => src.instContracts.filter((r) => r["ContractCode"] === name);
+  const foreignTx = position(futRows("臺股期貨").find((r) => r["Item"] === FOREIGN));
+
+  const txo = src.instCallPut.filter((r) => r["ContractCode"] === "臺指選擇權" && r["Item"] === FOREIGN);
+  const callRow = txo.find((r) => String(r["CallPut"]).toUpperCase() === "CALL");
+  const putRow = txo.find((r) => String(r["CallPut"]).toUpperCase() === "PUT");
+  const foreignTxo = callRow || putRow ? { "買權": position(callRow), "賣權": position(putRow) } : null;
+  const txoDate = rocToIso(txo[0]?.["Date"]);
+  if (txoDate && date && txoDate !== date) caveats.push(`臺指選擇權法人部位的日期（${txoDate}）與期貨法人部位（${date}）不同。`);
+
+  const retail = (name: string, code: string) => {
+    const rows = futRows(name);
+    if (!INSTITUTIONS.every((who) => rows.some((r) => r["Item"] === who))) return null;
+    let net = 0, change = 0;
+    for (const r of rows) {
+      const n = num(r["OpenInterest(Net)"]), t = num(r["TradingVolume(Net)"]);
+      if (n === null || t === null) return null;
+      net -= n;
+      change -= t;
+    }
+    const daily = src.futDaily.filter(
+      (r) => r["Contract"] === code && r["TradingSession"] === "一般" && !String(r["ContractMonth(Week)"] ?? "").includes("/"),
+    );
+    const dailyDate = rocToIso(latest(daily, "Date")?.["Date"]);
+    let oi: number | null = null;
+    if (daily.length && dailyDate === date) {
+      oi = daily.reduce((sum, r) => sum + (num(r["OpenInterest"]) ?? 0), 0);
+    } else if (daily.length) {
+      caveats.push(`${name}的行情日期（${dailyDate}）與法人部位（${date}）不同，不計算多空比。`);
+    }
+    return {
+      "未平倉淨口數": net,
+      "交易淨口數": change,
+      "全市場未平倉": oi,
+      "多空比%": oi ? Math.round((net / oi) * 10000) / 100 : null,
+    };
+  };
+
+  const pcr = latestPcr(src.pcr);
+  const mtx = retail("小型臺指期貨", "MTX");
+  const tmf = retail("微型臺指期貨", "TMF");
+
+  for (const [empty, label] of [
+    [!foreignTx || !mtx || !tmf, L.instContracts],
+    [!foreignTxo, L.instCallPut],
+    [!pcr, L.pcr],
+    [(mtx && mtx["全市場未平倉"] === null) || (tmf && tmf["全市場未平倉"] === null), L.futDaily],
+  ] as const) {
+    if (empty && failed(label)) caveats.push(`因為上游取得失敗，無法取得${label}。`);
+  }
+  caveats.push(
+    "單位為口。交易淨口數是當天買進減賣出，不一定等於未平倉淨口數與前一交易日的差；" +
+      "本服務只有最新一天的資料，不提供未平倉增減。散戶指三大法人以外的全部交易人，" +
+      "散戶淨部位＝−(三大法人淨部位合計)；多空比＝散戶淨部位 ÷ 該契約全市場未平倉，正數偏多、負數偏空。",
+  );
+
+  return {
+    "日期": date,
+    "外資台指期": foreignTx,
+    "外資臺指選擇權": foreignTxo,
+    "散戶小台": mtx,
+    "散戶微台": tmf,
+    "Put/Call 比": pcr,
   };
 }
 
@@ -2259,7 +2362,7 @@ export function buildMarketEvents(src: MarketEventsSources, today: string, error
 // ============================================================================
 
 export const FUTURES_SOURCE_LABELS = {
-  daily: "期貨每日交易行情",
+  daily: MARKET_SOURCE_LABELS.futDaily,
   inst: MARKET_SOURCE_LABELS.instContracts,
   largeTraders: MARKET_SOURCE_LABELS.largeTraders,
   settlement: "期貨最後結算價",

@@ -104,6 +104,7 @@ export const DS_INST_TOTAL = "taifex/MarketDataOfMajorInstitutionalTradersGenera
 export const DS_INST_CONTRACTS = "taifex/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate";
 export const DS_PCR = "taifex/PutCallRatio";
 export const DS_LARGE_TRADERS = "taifex/OpenInterestOfLargeTradersFutures";
+export const DS_INST_CALL_PUT = "taifex/MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate"; // scope="chips"
 
 // snapshot.futures（另用上面的三大法人各契約與大額交易人）
 export const DS_FUT_DAILY = "taifex/DailyMarketReportFut"; // 期貨每日交易行情
@@ -122,7 +123,7 @@ export const SNAPSHOT_DATASETS = [
   DS_MARGIN, DS_SBL,
   ...Object.values(ESG_TOPIC_DATASETS),
   DS_INDICES, DS_TURNOVER, DS_TOP20,
-  DS_INST_TOTAL, DS_INST_CONTRACTS, DS_PCR, DS_LARGE_TRADERS,
+  DS_INST_TOTAL, DS_INST_CONTRACTS, DS_PCR, DS_LARGE_TRADERS, DS_INST_CALL_PUT,
   DS_FUT_DAILY, DS_FUT_SETTLE,
   DS_HOLIDAYS,
   DS_AGM,

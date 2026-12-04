@@ -1046,6 +1046,77 @@ describe.each(ERAS)("MCP handler seam（%s era）", (era) => {
     expect(out).not.toHaveProperty("證券市場");
   });
 
+  describe("snapshot.market scope=chips", () => {
+    // 2026-12-03 的真實上游數字；券商發布的 12/4 籌碼快訊裡的「前值」（小台 -16.70%、微台 3.41%）對得上這一天。
+    const inst = (ContractCode: string, Item: string, oi: string, trade: string) => ({
+      Date: "20261203", ContractCode, Item, "OpenInterest(Net)": oi, "TradingVolume(Net)": trade,
+    });
+    const CHIPS_INST = [
+      inst("臺股期貨", "外資及陸資", "-106688", "493"),
+      inst("小型臺指期貨", "自營商", "-1702", "-1193"),
+      inst("小型臺指期貨", "投信", "-22", "6"),
+      inst("小型臺指期貨", "外資及陸資", "7602", "3153"),
+      inst("微型臺指期貨", "自營商", "-25253", "5425"),
+      inst("微型臺指期貨", "投信", "0", "0"),
+      inst("微型臺指期貨", "外資及陸資", "22419", "15249"),
+    ];
+    const cp = (CallPut: string, Item: string, oi: string, trade: string) => ({
+      Date: "20261203", ContractCode: "臺指選擇權", CallPut, Item, "OpenInterest(Net)": oi, "TradingVolume(Net)": trade,
+    });
+    const CALL_PUT = [
+      cp("CALL", "自營商", "9517", "3286"),
+      cp("CALL", "外資及陸資", "13390", "601"),
+      cp("PUT", "外資及陸資", "555", "-845"),
+    ];
+    const tmf = (month: string, session: string, oi: string) => ({
+      ...futRow("TMF", month, session, "42002", "1", oi), Date: "20261203",
+    });
+    const CHIPS_DAILY = [
+      ["202612", "68804"], ["202701", "8539"], ["202702", "936"], ["202703", "2523"], ["202706", "1028"], ["202709", "1328"],
+    ].map(([m, oi]) => tmf(m, "一般", oi));
+    CHIPS_DAILY.push(tmf("202612", "盤後", "-"), tmf("202612/202701", "一般", "999"));
+    CHIPS_DAILY.push({ ...futRow("MTX", "202612", "一般", "42000", "1", "35198"), Date: "20261203" });
+
+    const stub = (over: { callPut?: () => Response; daily?: unknown[] } = {}) => {
+      overrideFetch((u) => u.includes("DetailsOfFuturesContractsBytheDate"), () => jsonResponse(CHIPS_INST));
+      overrideFetch((u) => u.includes("CallsAndPutsBytheDate"), over.callPut ?? (() => jsonResponse(CALL_PUT)));
+      overrideFetch((u) => u.includes("DailyMarketReportFut"), () => jsonResponse(over.daily ?? CHIPS_DAILY));
+    };
+
+    it("外資部位、散戶淨部位與多空比、P/C 比，和券商的籌碼快訊一致", async () => {
+      stub();
+      const out = await callTool("snapshot.market", { scope: "chips" });
+      const c = out["籌碼快訊"];
+      expect(c.日期).toBe("2026-12-03");
+      expect(c.外資台指期).toEqual({ 未平倉淨口數: -106688, 交易淨口數: 493 });
+      expect(c.外資臺指選擇權).toEqual({
+        買權: { 未平倉淨口數: 13390, 交易淨口數: 601 },
+        賣權: { 未平倉淨口數: 555, 交易淨口數: -845 },
+      });
+      // 全市場未平倉只加一般時段各月份，不含盤後的 "-" 與價差列
+      expect(c.散戶微台).toEqual({ 未平倉淨口數: 2834, 交易淨口數: -20674, 全市場未平倉: 83158, "多空比%": 3.41 });
+      expect(c.散戶小台).toMatchObject({ 未平倉淨口數: -5878, "多空比%": -16.7 });
+      expect(c["Put/Call 比"]).toMatchObject({ "未平倉 Put/Call 比%": 85.33 });
+      expect(out).not.toHaveProperty("期貨籌碼");
+      expect(out).not.toHaveProperty("證券市場");
+    });
+
+    it("行情與法人部位不是同一天時不算多空比，並說明原因", async () => {
+      stub({ daily: CHIPS_DAILY.map((r) => ({ ...r, Date: "20261202" })) });
+      const out = await callTool("snapshot.market", { scope: "chips" });
+      expect(out["籌碼快訊"].散戶微台).toMatchObject({ 未平倉淨口數: 2834, 全市場未平倉: null, "多空比%": null });
+      expect(out.caveats.join()).toContain("不計算多空比");
+    });
+
+    it("選擇權法人表抓失敗時只影響那一段", async () => {
+      stub({ callPut: () => new Response("down", { status: 503 }) });
+      const out = await callTool("snapshot.market", { scope: "chips" });
+      expect(out["籌碼快訊"].外資臺指選擇權).toBeNull();
+      expect(out["籌碼快訊"].散戶微台["多空比%"]).toBe(3.41);
+      expect(out.caveats.join()).toContain("三大法人選擇權買賣權取得失敗");
+    });
+  });
+
   it("snapshot.market：某一段抓失敗時只影響那一段", async () => {
     overrideFetch((u) => u.includes("PutCallRatio"), () => new Response("down", { status: 503 }));
     const out = await callTool("snapshot.market", {});
