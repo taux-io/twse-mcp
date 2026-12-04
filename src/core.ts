@@ -2292,8 +2292,8 @@ export function addChipsChange(
   if (unavailable) caveats.push(unavailable);
   else if (expectedPrev === null) caveats.push("無法確認前一個交易日（休市日表取得失敗或未涵蓋），增減不計算。");
   else {
-    const latest = prev ? `最近一筆是 ${prev.date}` : "還沒有任何存檔";
-    caveats.push(`前一交易日（${expectedPrev}）沒有籌碼存檔（${latest}；存檔自 ${CHIPS_ARCHIVE_SINCE} 起每天累積），增減不計算。`);
+    const detail = prev ? `最近一筆是 ${prev.date}` : `最早一筆存檔是 ${CHIPS_ARCHIVE_SINCE}，更早的無法回補`;
+    caveats.push(`前一交易日（${expectedPrev}）沒有籌碼存檔（${detail}），增減不計算。`);
   }
 }
 
