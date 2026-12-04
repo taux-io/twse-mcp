@@ -1147,11 +1147,13 @@ describe.each(ERAS)("MCP handler seam（%s era）", (era) => {
       expect(out.caveats.join()).toContain("存檔缺外資臺指選擇權買權");
     });
 
-    it("還沒有任何存檔：增減是 null 並說明", async () => {
+    it("前一交易日早於最早一筆存檔：增減是 null，說明最早一筆是哪天", async () => {
       stub();
       const { out } = await withArchive(null);
       expect(out["籌碼快訊"].散戶微台.增減).toBeNull();
-      expect(out.caveats.join()).toContain("還沒有任何存檔");
+      const caveats = out.caveats.join();
+      expect(caveats).toContain("前一交易日（2026-12-02）沒有籌碼存檔（最早一筆存檔是 2026-12-03，更早的無法回補）");
+      expect(caveats).not.toContain("還沒有任何存檔");
     });
 
     it("行情與法人部位不是同一天時不算多空比，並說明原因", async () => {
