@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  previousTradingDay,
   dataGapNote,
   tradingCalendar,
   withStoredHolidays,
@@ -1345,5 +1346,15 @@ describe("findPledge", () => {
     expect(findPledge([{ ...rows[0], 公司名稱: evil }], "2303")).toBeNull();
     expect(findPledge([{ ...rows[0], 公司名稱: `${evil}\n${rows[0].公司名稱}` }], "2303")?.ratio).toBe(3.1);
     expect(performance.now() - t0).toBeLessThan(1000);
+  });
+});
+
+describe("previousTradingDay", () => {
+  const table = { rows: [{ Name: "元旦", Date: "1160101" }, { Name: "測試休市", Date: "1151204" }], liveYears: ["2026", "2027"], storedYears: [] };
+  it("跳過週末與休市日；跨進休市日表沒有的年份時回 null", () => {
+    expect(previousTradingDay("2026-12-03", table)).toBe("2026-12-02");
+    expect(previousTradingDay("2026-12-07", table)).toBe("2026-12-03"); // 週末與 12-04 休市都跳過
+    expect(previousTradingDay("2027-01-04", table)).toBe("2026-12-31");
+    expect(previousTradingDay("2026-01-01", table)).toBeNull(); // 2025 不在表上
   });
 });

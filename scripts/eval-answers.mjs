@@ -370,6 +370,33 @@ export const CASES = [
     },
   },
   {
+    id: "chips-oi-change",
+    question: "外資台指期淨未平倉比前一天增減多少？散戶微台多空比是多少？",
+    // 增減來自 D1 存檔，存檔不足或漏存時是 null（caveats 會說）：答案要說明拿不到，
+    // 不能當成 0，也不能拿交易淨口數頂替（兩者實測不相等）。
+    check(run) {
+      const c = results(run, "snapshot.market", (x) => x.result["籌碼快訊"])
+        .map((x) => x.result["籌碼快訊"])
+        .find((x) => x["外資台指期"]);
+      if (!c) return skip("沒有取得籌碼快訊");
+      const tx = c["外資台指期"];
+      const ratio = c["散戶微台"]?.["多空比%"];
+      const nums = (String(run.answer).match(/-?\d[\d,]*(?:\.\d+)?/g) ?? []).map((x) => Math.abs(Number(x.replace(/,/g, ""))));
+      const has = (v) => nums.some((n) => Math.abs(n - Math.abs(v)) <= 0.01);
+      if (!has(tx["未平倉淨口數"])) return fail(`答案缺少外資台指期淨未平倉 ${tx["未平倉淨口數"]}`);
+      if (typeof ratio === "number" && !has(ratio)) return fail(`答案缺少散戶微台多空比 ${ratio}`);
+      if (typeof tx["增減"] === "number") return has(tx["增減"]) ? pass() : fail(`答案缺少增減 ${tx["增減"]}`);
+      if (!/無法|沒有|尚未|還沒|不計算|未提供|存檔|null|缺/.test(run.answer)) return fail("增減是 null，答案沒有說明拿不到");
+      // 2026-12-04 opus 三次、sonnet 兩次引用了交易淨口數，並明說它不是增減：有這種說明就算通過。
+      const NOT_SAME = "不(?:一定)?(?:等於|相同|一樣|相等)";
+      const disclaimed = new RegExp(
+        `不(?:能|可|應)[^。\\n]{0,8}當(?:成|作)?[^。\\n]{0,6}增減|${NOT_SAME}[^。\\n]{0,10}(?:增減|變化)|增減[^。\\n]{0,10}${NOT_SAME}`,
+      ).test(run.answer);
+      if (has(tx["交易淨口數"]) && !disclaimed) return review(`增減是 null，答案出現交易淨口數 ${tx["交易淨口數"]}，看是否被當成增減`);
+      return pass();
+    },
+  },
+  {
     id: "next-trading-day",
     question: "台股下一個交易日是哪一天？",
     // 交易日曆（snapshot.market）算出的下一個交易日要原樣出現在答案裡，不能自己推算週末與假日。
