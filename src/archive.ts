@@ -223,7 +223,10 @@ async function archiveChips(db: D1Database): Promise<TableResult> {
     ),
   );
   const p = chipsPositions(buildChipsMarket({ instContracts, instCallPut, pcr: [], futDaily: [] }, [], []));
-  if (!p) throw new Error("三大法人各期貨契約沒有取得或沒有日期，籌碼快訊不存");
+  if (!p) {
+    const why = failed.length ? `取得失敗：${failed.join("、")}` : "取得成功但沒有日期";
+    throw new Error(`三大法人各期貨契約沒有取得或沒有日期，籌碼快訊不存（${why}）`);
+  }
   await db.prepare(SCHEMA_CHIPS).run();
   await db
     .prepare(UPSERT_CHIPS)
