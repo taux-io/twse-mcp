@@ -9,19 +9,24 @@ name: smoke
 # 10 ms CPU 的寬容額度；2026-10-31 已升級 Workers Paid，這個做法照舊。）
 #
 # - pull_request：合併前擋下會讓某支工具在真實資料上失敗的改動
-# - schedule：上游資料每天變，程式沒變也可能開始失敗；失敗就開 issue
+# - workflow_run：每天上游健檢（upstream-health.yml 的排程）跑完就接著跑。上游資料每天變，
+#   程式沒變也可能開始失敗；失敗就開 issue。
+#   不自己排 cron：GitHub 的排程 2026-12 起會晚 8～15 小時、偶爾整天沒觸發，兩支各排各的，
+#   「在健檢之後跑」沒有保證。接在健檢後面，順序一定對；代價是健檢那天沒觸發，這支也不跑。
 #
-# 排程時另外對正式環境做存活檢查：工具清單、快捷指令與首頁，外加 modern 的 dataset.get
+# 每日那次另外對正式環境做存活檢查：工具清單、快捷指令與首頁，外加 modern 的 dataset.get
 # 一次（共 9 個請求），其餘工具不呼叫。
 # 本機測不到部署失敗、網域設定跑掉、正式環境跑的不是 main 這類問題。
 #
-# 排程時也比對官方 MCP Registry 上的條目（scripts/check-registry.mjs）：它的連線位址必須與
+# 每日那次也比對官方 MCP Registry 上的條目（scripts/check-registry.mjs）：它的連線位址必須與
 # repo 的 server.json 相同。發布憑證在 repo 這一側鎖不住，所以每天看一次結果。
 
 on:
   pull_request:
-  schedule:
-    - cron: "7 2 * * *" # 每天 02:07 UTC（台北 10:07），在上游健檢（09:37）之後
+  workflow_run:
+    workflows: ["upstream health"]
+    types: [completed] # 健檢成功或失敗都跑：健檢失敗不代表我們的工具也壞了
+    branches: [main]
   workflow_dispatch:
 
 # 預設唯讀。要寫入的那個 job（report）自己宣告權限。
@@ -34,6 +39,8 @@ concurrency:
 
 jobs:
   smoke:
+    # 只接健檢的排程；有人手動重跑健檢時不跟著跑，也不因此多開 issue。
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -89,7 +96,7 @@ jobs:
 
       # 開 issue 的是另一個 job，沒有這個工作目錄，報告用 artifact 傳過去。
       - name: 保留報告給開 issue 的 job
-        if: failure() && github.event_name == 'schedule'
+        if: failure() && github.event_name == 'workflow_run'
         uses: actions/upload-artifact@v7
         with:
           name: smoke-reports
@@ -106,7 +113,7 @@ jobs:
   report:
     needs: smoke
     # failure() 一定要寫：只寫 needs.smoke.result 的話會被隱含的 success() 蓋掉，這個 job 永遠被跳過。
-    if: failure() && github.event_name == 'schedule'
+    if: failure() && github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -117,7 +124,7 @@ jobs:
         with:
           name: smoke-reports
 
-      # 只有排程的失敗開 issue；PR 的失敗留在 PR 上看。作法與 upstream-health 相同：
+      # 只有每日那次的失敗開 issue；PR 的失敗留在 PR 上看。作法與 upstream-health 相同：
       # 標籤先確保存在，查找綁作者與標籤，已存在就留言。
       - name: 排程失敗就開 issue
         env:
