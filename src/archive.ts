@@ -219,7 +219,7 @@ async function archiveChips(db: D1Database): Promise<TableResult> {
   const failed: string[] = [];
   const [instContracts, instCallPut] = await Promise.all(
     [DS_INST_CONTRACTS, DS_INST_CALL_PUT].map((ds) =>
-      fetchDataset(ds).catch(() => (failed.push(ds), [] as Row[])),
+      fetchDataset(ds).catch((e: unknown) => (failed.push(`${ds}（${e instanceof Error ? e.message : String(e)}）`), [] as Row[])),
     ),
   );
   const p = chipsPositions(buildChipsMarket({ instContracts, instCallPut, pcr: [], futDaily: [] }, [], []));
