@@ -1736,6 +1736,15 @@ describe("對上游的禮貌：User-Agent 與重試", () => {
     await expect(fetchDataset("exchangeReport/STOCK_DAY_ALL")).rejects.toThrow("HTTP 404");
     expect(notFound).toHaveLength(1);
   });
+
+  it("網路錯誤重試一次後仍失敗，訊息帶出是哪個網址", async () => {
+    const fetchMock = vi.fn(async () => Promise.reject(new TypeError("fetch failed")));
+    vi.stubGlobal("fetch", fetchMock);
+    const err = (await fetchDataset("exchangeReport/STOCK_DAY_ALL").catch((e: Error) => e)) as Error;
+    expect(err.message).toContain("fetch failed");
+    expect(err.message).toContain("exchangeReport/STOCK_DAY_ALL");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 /**

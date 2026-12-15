@@ -654,7 +654,8 @@ async function fetchWithRetry(url: string, init: RequestInit, timeoutMs: number)
       if ((e as Error)?.name === "TimeoutError") {
         throw new UpstreamTimeoutError(`上游逾時（${timeoutMs / 1000} 秒沒有回應）for ${url}`);
       }
-      if (last) throw e;
+      // 網路層錯誤（例如 undici 的 "fetch failed"）不帶網址，補上才看得出是哪份上游。
+      if (last) throw new Error(`${e instanceof Error ? e.message : String(e)} for ${url}`, { cause: e });
     }
     await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
   }
