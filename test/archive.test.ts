@@ -220,6 +220,7 @@ describe("每日存檔：籌碼快訊淨部位（真的 SQLite）", () => {
     expect(sqlite.prepare("SELECT call_foreign, put_foreign FROM chips_daily").get()).toEqual({ call_foreign: 13390, put_foreign: 555 });
     // 照樣寫入，但標成失敗：排程才會報錯
     expect(r.chips_daily).toMatchObject({ rows: 1, error: expect.stringContaining("CallsAndPuts") });
+    expect(r.chips_daily.error).toContain("HTTP 500");
   });
 
   it("選擇權表的日期與期貨法人表不同：買權賣權存 NULL，不歸到錯的那一天", async () => {
@@ -237,7 +238,9 @@ describe("每日存檔：籌碼快訊淨部位（真的 SQLite）", () => {
     const { db, writes } = recordingDb();
     const r = await archiveDaily(db);
     expect(writes.some((w) => w.sql.includes("chips_daily"))).toBe(false);
-    expect(r.chips_daily.error).toEqual(expect.any(String));
+    // 除了是哪份資料集，也要看得出為什麼失敗
+    expect(r.chips_daily.error).toContain("取得失敗：taifex/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate");
+    expect(r.chips_daily.error).toContain("HTTP 500");
   });
 
   it("previousChips 回指定日期之前最近的一筆；沒綁定或表還沒建時回 unavailable", async () => {
