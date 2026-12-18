@@ -1171,24 +1171,21 @@ describe("上游健檢抓取時的重試", () => {
     expect((await fetchBody("opendata/t187ap21", { wait: noWait })).status).toBe(200);
     expect(calls).toHaveLength(2);
     stub([new Error("fetch failed")]);
-    expect(await fetchBody("opendata/t187ap21", { wait: noWait })).toEqual({ status: 0, body: "fetch failed", timedOut: false });
+    expect(await fetchBody("opendata/t187ap21", { wait: noWait })).toEqual({ status: 0, body: "fetch failed" });
     stub([new Response("<html>", { status: 200, headers: { "content-type": "text/html; charset=UTF-8" } })]);
     expect(await fetchBody("opendata/t187ap21", { wait: noWait })).toEqual({ status: 200, body: "<html>", contentType: "text/html; charset=UTF-8" });
-    const timeout = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
-    stub([timeout]);
-    expect((await fetchBody("opendata/t187ap21", { wait: noWait })).timedOut).toBe(true);
   });
 });
 
 /**
  * 大型資料集在交易所的 CDN 快取過期時傳得很慢，健檢第一次去抓會逾時。排程的健檢因此幾乎每天都是紅的
- *（2026-11-02 到 11-13 的 12 次裡 11 次失敗），而正式環境同一時間讀得到。逾時的資料集在全部掃完後重抓一次，
- * 仍然逾時才回報。
+ *（2026-11-02 到 11-13 的 12 次裡 11 次失敗），而正式環境同一時間讀得到。2026-12-18 則是連線傳到一半被切斷
+ *（`terminated`），幾秒內的三次重試都失敗，事後再抓就好。連不上的資料集在全部掃完後重抓一次，仍然連不上才回報。
  */
-describe("上游健檢：逾時的資料集掃完後重抓一次", () => {
-  const TIMEOUT = { status: 0, body: "The operation was aborted due to timeout", timedOut: true };
+describe("上游健檢：連不上的資料集掃完後重抓一次", () => {
+  const TIMEOUT = { status: 0, body: "The operation was aborted due to timeout" };
   const OK = { status: 200, body: '[{"a":1}]' };
-  const run = async (ids: string[], script: Record<string, Array<{ status: number; body: string; timedOut?: boolean }>>) => {
+  const run = async (ids: string[], script: Record<string, Array<{ status: number; body: string }>>) => {
     const calls: string[] = [];
     let clock = 0;
     const result = await sweep(ids, {
@@ -1208,7 +1205,7 @@ describe("上游健檢：逾時的資料集掃完後重抓一次", () => {
     expect(r.responses.get("big")).toEqual(OK);
     expect(r.rechecked).toEqual([{ id: "big", recovered: true, seconds: 20 }]);
   });
-  it("重抓仍然逾時：照實回報，並註明重抓過", async () => {
+  it("重抓仍然連不上：照實回報，並註明重抓過", async () => {
     const r = await run(["big"], { big: [TIMEOUT] });
     expect(r.rechecked).toEqual([{ id: "big", recovered: false, seconds: 10 }]);
     const problem = classify("big", r.responses.get("big")!, new Date(), {});
@@ -1219,15 +1216,20 @@ describe("上游健檢：逾時的資料集掃完後重抓一次", () => {
     const r = await run(["big", "b", "c"], { big: [TIMEOUT, OK] });
     expect(r.calls).toEqual(["big", "b", "c", "big"]);
   });
-  it("格式錯誤、504、連線失敗不重抓：只有逾時才重抓", async () => {
-    const r = await run(["html", "gw", "down", "ok"], {
+  it("連線中途被切斷（terminated）這類網路錯誤也重抓", async () => {
+    const r = await run(["opt", "ok"], { opt: [{ status: 0, body: "terminated" }, OK] });
+    expect(r.calls).toEqual(["opt", "ok", "opt"]);
+    expect(r.responses.get("opt")).toEqual(OK);
+    expect(r.rechecked).toEqual([{ id: "opt", recovered: true, seconds: 20 }]);
+  });
+  it("格式錯誤、504 不重抓：只有連不上才重抓", async () => {
+    const r = await run(["html", "gw", "ok"], {
       html: [{ status: 200, body: "<html>" }],
       gw: [{ status: 504, body: "gateway timeout" }],
-      down: [{ status: 0, body: "fetch failed" }],
     });
-    expect(r.calls).toEqual(["html", "gw", "down", "ok"]);
+    expect(r.calls).toEqual(["html", "gw", "ok"]);
     expect(r.rechecked).toEqual([]);
-    expect(classify("down", r.responses.get("down")!, new Date(), {})?.detail).not.toContain("重抓");
+    expect(classify("gw", r.responses.get("gw")!, new Date(), {})?.detail).not.toContain("重抓");
   });
   it("重抓拿到的回應照常分類：200 但讀不了的內容仍然是 format", async () => {
     const r = await run(["big"], { big: [TIMEOUT, { status: 200, body: "<html>maintenance</html>" }] });

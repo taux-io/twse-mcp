@@ -106,9 +106,9 @@ function readableCsv(id, body, catalog) {
  * @param {number} [maxBodyBytes]
  */
 export function classify(id, { status, body, rechecked, contentType }, now, catalog, maxBodyBytes = MAX_BODY_BYTES) {
-  // status 0 是 fetchBody 重試後仍連不上，body 是錯誤訊息。rechecked 是 sweep 掃完後重抓過、仍然逾時。
+  // status 0 是 fetchBody 重試後仍連不上，body 是錯誤訊息。rechecked 是 sweep 掃完後重抓過、仍然連不上。
   if (status === 0) {
-    return { kind: "http", detail: `連線失敗：${quoted(body, 200)}${rechecked ? "（全部掃完後重抓一次，仍然逾時）" : ""}` };
+    return { kind: "http", detail: `連線失敗：${quoted(body, 200)}${rechecked ? "（全部掃完後重抓一次，仍然失敗）" : ""}` };
   }
   if (status < 200 || status >= 300) return { kind: "http", detail: `HTTP ${status}` };
   let data;
@@ -179,7 +179,7 @@ export function classify(id, { status, body, rechecked, contentType }, now, cata
  *
  * @param {string} id
  * @param {{ wait?: (ms: number) => Promise<unknown> }} [options]
- * @returns {Promise<{ status: number, body: string, contentType?: string, timedOut?: boolean }>}
+ * @returns {Promise<{ status: number, body: string, contentType?: string }>}
  */
 export async function fetchBody(id, { wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   let last;
@@ -201,19 +201,22 @@ export async function fetchBody(id, { wait = (ms) => new Promise((r) => setTimeo
     }
     if (attempt < 3) await wait(2000 * attempt);
   }
-  // timedOut：三次都連不上，而且最後一次是逾時。sweep 只對這一種重抓。
-  return response ?? { status: 0, body: String(last?.message ?? last), timedOut: last?.name === "TimeoutError" };
+  return response ?? { status: 0, body: String(last?.message ?? last) };
 }
 
 /**
- * 把每個資料集抓一遍；逾時的那些，等全部抓完後再抓一次。
+ * 把每個資料集抓一遍；連不上的那些（逾時與其他網路錯誤），等全部抓完後再抓一次。
  *
  * 為什麼重抓：交易所的 CDN 快取過期時，大型資料集（`opendata/t187ap37_L` 45 MB 等）要很久才傳完，
  * 第一個去抓的人會逾時。2026-11-02 到 11-13 的 12 次排程健檢有 11 次失敗，逾時類集中在三個大型資料集，
  * 而正式環境同一時間讀得到。觀察到的現象是「逾時之後再抓就命中快取」，所以隔一段時間再抓一次，
  * 仍然逾時才算真的抓不到。
  *
- * 只重抓逾時。連線失敗與持續的 5xx 不重抓，照實回報。重抓用的是同一個 fetchDataset，沒有放寬逾時：
+ * 其他網路錯誤也重抓：2026-12-18 的排程健檢裡，`taifex/DailyMarketReportOpt` 傳到一半被切斷（`terminated`），
+ * fetchBody 在幾秒內的三次都失敗，事後手動抓與重跑都正常。上游短暫不穩會持續超過那幾秒，
+ * 隔幾分鐘（全部掃完）再抓一次才分得出是一時的還是真的壞了。
+ *
+ * 持續的 5xx 不重抓，照實回報。重抓用的是同一個 fetchDataset，沒有放寬逾時：
  * 冷快取到底要多久才傳完沒有量到（2026-11-13 試過，CDN 當時都是命中，查詢參數也繞不過），
  * 所以把每次重抓隔了多久、有沒有恢復記下來，讓排程的執行紀錄累積這個數字。
  *
@@ -221,7 +224,7 @@ export async function fetchBody(id, { wait = (ms) => new Promise((r) => setTimeo
  */
 export async function sweep(ids, { fetchDataset = fetchBody, now = Date.now, concurrency = 4 } = {}) {
   const responses = new Map();
-  const timedOutAt = new Map();
+  const failedAt = new Map();
   let next = 0;
   // 同時 4 條：對上游客氣一點，這是每日一次的健檢，不趕時間。
   await Promise.all(
@@ -230,14 +233,14 @@ export async function sweep(ids, { fetchDataset = fetchBody, now = Date.now, con
         const id = ids[next++];
         const r = await fetchDataset(id);
         responses.set(id, r);
-        if (r.status === 0 && r.timedOut) timedOutAt.set(id, now());
+        if (r.status === 0) failedAt.set(id, now());
       }
     }),
   );
   const rechecked = [];
-  for (const [id, at] of timedOutAt) {
+  for (const [id, at] of failedAt) {
     const r = await fetchDataset(id);
-    const recovered = !(r.status === 0 && r.timedOut);
+    const recovered = r.status !== 0;
     responses.set(id, recovered ? r : { ...r, rechecked: true });
     rechecked.push({ id, recovered, seconds: Math.round((now() - at) / 1000) });
   }
@@ -255,7 +258,7 @@ async function main() {
   }
   // 重抓的結果印在 log，不進報告：恢復的不是問題，沒恢復的已經在問題清單裡。
   for (const r of rechecked) {
-    console.log(`重抓 ${r.id}：${r.recovered ? "恢復" : "仍然逾時"}（第一次逾時後 ${r.seconds} 秒）`);
+    console.log(`重抓 ${r.id}：${r.recovered ? "恢復" : "仍然連不上"}（第一次失敗後 ${r.seconds} 秒）`);
   }
   problems.sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
   const lines = [
